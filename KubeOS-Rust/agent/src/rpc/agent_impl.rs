@@ -208,7 +208,14 @@ impl AgentImpl {
         self.disable_reboot.store(false, Ordering::Relaxed);
         Ok(Response { status: AgentStatus::Rollbacked })
     }
-
+    
+    // nix::sys::reboot::reboot() returns Result<Infallible>. Once the `?`
+    // operator is used on it, newer rustc versions consider the following
+    // `Ok(())` unreachable and emit the `unreachable_code` lint, which the
+    // Makefile promotes to a hard error via `-D warnings`. Suppress the lint
+    // here since the code is still valid for older toolchains and for the
+    // `disable_reboot` early-return path above.
+    #[allow(unreachable_code)]
     fn reboot(&self) -> Result<()> {
         info!("Wait to reboot");
         std::io::stdout().flush()?;
