@@ -2167,6 +2167,52 @@ function install_bootloader() {{
         echo "Unsupported architecture: $ARCH"
         return 1
     fi
+
+    # Write UEFI boot entry to NVRAM (skipped if efibootmgr not installed)
+    local target_disk="{TARGET_DISK}"
+    local boot_part=1
+    local efi_file
+    if [ "$ARCH" = "x86_64" ]; then
+        efi_file="\EFI\openEuler\grubx64.efi"
+    else
+        efi_file="\EFI\openEuler\grubaa64.efi"
+    fi
+
+    # Remount efivars as RW if needed (live boot may mount it RO)
+    mount -o remount,rw /sys/firmware/efi/efivars 2>/dev/null || true
+
+    if command -v efibootmgr >/dev/null 2>&1; then
+        # Remove old entries with the same label to avoid duplicates
+        for entry in $(efibootmgr 2>/dev/null | grep -E '^Boot[0-9A-Fa-f]{{4}}\*? openEuler' | cut -c5-8 || true); do
+            efibootmgr -b "$entry" -B 2>/dev/null || true
+        done
+
+        # Create boot entry and prepend it to existing BootOrder
+        if efibootmgr -c -d "$target_disk" -p "$boot_part" -l "$efi_file" -L openEuler 2>/dev/null; then
+            local boot_num
+            boot_num=$(efibootmgr | grep -F "$efi_file" | head -1 | cut -c5-8 || true)
+            if [ -n "$boot_num" ]; then
+                # Prepend new entry to existing BootOrder, removing any duplicate
+                local new_order="$boot_num"
+                local old_order
+                old_order=$(efibootmgr | grep "BootOrder" | cut -d ':' -f2 | tr -d ' ' || true)
+                if [ -n "$old_order" ]; then
+                    local entry
+                    for entry in $(echo "$old_order" | tr ',' ' '); do
+                        if [ "$entry" != "$boot_num" ]; then
+                            new_order="$new_order,$entry"
+                        fi
+                    done
+                fi
+                efibootmgr -o "$new_order" 2>/dev/null || true
+            fi
+        else
+            echo "Warning: failed to create EFI boot entry (efivars may not be writable)"
+        fi
+    else
+        echo "efibootmgr not found, skipping UEFI boot entry creation"
+    fi
+
     return 0
 }}
 
