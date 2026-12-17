@@ -88,10 +88,10 @@ func deleteSerialLabel(ctx context.Context, r common.ReadStatusWriter, nodes []c
 	var errList []error
 	for _, node := range nodes {
 		if _, ok := node.Labels[values.LabelSerial]; ok {
-			delete(node.Labels, values.LabelSerial)
-			if err := r.Update(ctx, &node); err != nil {
+			if err := deleteNodeLabelWithRetry(ctx, r, &node, values.LabelSerial); err != nil {
 				log.Error(err, "unable to delete serial label ", "node", node.Name+", skip this node")
 				errList = append(errList, err)
+				continue
 			}
 			log.Info("delete node " + node.Name + " serial label " + values.LabelSerial + " successfully")
 		}
@@ -104,36 +104,38 @@ func deleteSerialLabel(ctx context.Context, r common.ReadStatusWriter, nodes []c
 
 func (u upgradeOps) updateNodeAndOSins(ctx context.Context, r common.ReadStatusWriter, os *upgradev1.OS,
 	node *corev1.Node, osInstance *upgradev1.OSInstance) error {
-	if osInstance.Spec.UpgradeConfigs.Version != os.Spec.UpgradeConfigs.Version {
-		if err := deepCopySpecConfigs(os, osInstance, values.UpgradeConfigName); err != nil {
-			return err
-		}
-	}
-	if osInstance.Spec.SysConfigs.Version != os.Spec.SysConfigs.Version {
-		if err := deepCopySpecConfigs(os, osInstance, values.SysConfigName); err != nil {
-			return err
-		}
-		// exchange "grub.cmdline.current" and "grub.cmdline.next"
-		for i, config := range osInstance.Spec.SysConfigs.Configs {
-			if config.Model == "grub.cmdline.current" {
-				osInstance.Spec.SysConfigs.Configs[i].Model = "grub.cmdline.next"
-			}
-			if config.Model == "grub.cmdline.next" {
-				osInstance.Spec.SysConfigs.Configs[i].Model = "grub.cmdline.current"
+	mutate := func(latest *upgradev1.OSInstance) error {
+		if latest.Spec.UpgradeConfigs.Version != os.Spec.UpgradeConfigs.Version {
+			if err := deepCopySpecConfigs(os, latest, values.UpgradeConfigName); err != nil {
+				return err
 			}
 		}
+		if latest.Spec.SysConfigs.Version != os.Spec.SysConfigs.Version {
+			if err := deepCopySpecConfigs(os, latest, values.SysConfigName); err != nil {
+				return err
+			}
+			// exchange "grub.cmdline.current" and "grub.cmdline.next"
+			for i, config := range latest.Spec.SysConfigs.Configs {
+				if config.Model == "grub.cmdline.current" {
+					latest.Spec.SysConfigs.Configs[i].Model = "grub.cmdline.next"
+				}
+				if config.Model == "grub.cmdline.next" {
+					latest.Spec.SysConfigs.Configs[i].Model = "grub.cmdline.current"
+				}
+			}
+		}
+		latest.Spec.NodeStatus = values.NodeStatusUpgrade.String()
+		latest.Spec.NamespacedName = upgradev1.NamespacedName{Name: os.Name, Namespace: os.Namespace}
+		return nil
 	}
-	osInstance.Spec.NodeStatus = values.NodeStatusUpgrade.String()
-	osInstance.Spec.NamespacedName = upgradev1.NamespacedName{Name: os.Name, Namespace: os.Namespace}
 	log.V(1).Info("Wait to update osinstance name:" + osInstance.Name + " node name is " + node.Name)
-	if err := r.Update(ctx, osInstance); err != nil {
+	if err := updateOSInstanceSpecWithRetry(ctx, r, osInstance, mutate); err != nil {
 		log.Error(err, "unable to update", "osInstance", osInstance.Name)
 		return err
 	}
 	log.Info("Update osinstance spec successfully")
-
-	node.Labels[values.LabelUpgrading] = ""
-	if err := r.Update(ctx, node); err != nil {
+	// add node upgrading label
+	if err := updateNodeLabelWithRetry(ctx, r, node, values.LabelUpgrading); err != nil {
 		log.Error(err, "unable to label", "node", node.Name)
 		return err
 	}
@@ -176,6 +178,21 @@ func (c configOps) updateNodes(ctx context.Context, r common.ReadStatusWriter, o
 				continue
 			}
 			count++
+		} else if isPendingSysConfig(node, osInstance) {
+			// The sysconfig spec was already assigned in a former reconcile, but
+			// the configuring label is missing on the node (e.g. the label update
+			// conflicted with a concurrent kubele node-status update and was
+			// skipped, while the osinstance spec update had already succeeded).
+			// The version check above would skip such a node forever, leaving the
+			// config unexecuted, so re-add to execute the pending config.
+			log.Info("Node " + node.Name + " has pending sysconfig " + osInstance.Spec.SysConfigs.Version +
+				" without configuring label, re-add the label to recover it")
+			if err := updateNodeLabelWithRetry(ctx, r, &node, values.LabelConfiguring); err != nil {
+				log.Error(err, "failed to recover pending config, skip this node ")
+				errList = append(errList, err)
+				continue
+			}
+			count++
 		}
 	}
 	if count == 0 && os.Spec.ExecutionMode == ExecutionModeSerial {
@@ -190,22 +207,44 @@ func (c configOps) updateNodes(ctx context.Context, r common.ReadStatusWriter, o
 
 }
 
+// isPendingSysConfig reports whether the node has a sysconfig assignment which
+// was already written to the osinstance spec (nodestatus is "config") but was
+// never executed: the node carries neither the configuring label nor the upgrading
+// label and the osinstance status has not reported the spec version yet. The
+// osinstance status check also excludes the transient status in which os-proxy
+// remove the label after successful config bur has not reset nodestatus
+// back to "idle" yet, so a completed config is never re-triggered.
+func isPendingSysConfig(node corev1.Node, osInstance upgradev1.OSInstance) bool {
+	if _, ok := node.Labels[values.LabelConfiguring]; ok {
+		return false
+	}
+	if _, ok := node.Labels[values.LabelUpgrading]; ok {
+		return false
+	}
+	if osInstance.Spec.NodeStatus != values.NodeStatusConfig.String() {
+		return false
+	}
+	return osInstance.Status.SysConfigs.Version != osInstance.Spec.SysConfigs.Version
+}
+
 func (c configOps) updateNodeAndOSins(ctx context.Context, r common.ReadStatusWriter, os *upgradev1.OS,
 	node *corev1.Node, osInstance *upgradev1.OSInstance) error {
-	if err := deepCopySpecConfigs(os, osInstance, values.SysConfigName); err != nil {
-		return err
+	mutate := func(latest *upgradev1.OSInstance) error {
+		if err := deepCopySpecConfigs(os, latest, values.SysConfigName); err != nil {
+			return err
+		}
+		latest.Spec.NodeStatus = values.NodeStatusConfig.String()
+		latest.Spec.NamespacedName = upgradev1.NamespacedName{Name: os.Name, Namespace: os.Namespace}
+		return nil
 	}
-	osInstance.Spec.NodeStatus = values.NodeStatusConfig.String()
-	osInstance.Spec.NamespacedName = upgradev1.NamespacedName{Name: os.Name, Namespace: os.Namespace}
 	log.V(1).Info("Wait to update osinstance name:" + osInstance.Name + " node name is " + node.Name)
-	if err := r.Update(ctx, osInstance); err != nil {
+	if err := updateOSInstanceSpecWithRetry(ctx, r, osInstance, mutate); err != nil {
 		log.Error(err, "unable to update", "osInstance", osInstance.Name)
 		return err
 	}
 	log.Info("Update osinstance spec successfully")
 
-	node.Labels[values.LabelConfiguring] = ""
-	if err := r.Update(ctx, node); err != nil {
+	if err := updateNodeLabelWithRetry(ctx, r, node, values.LabelConfiguring); err != nil {
 		log.Error(err, "unable to label", "node", node.Name)
 		return err
 	}
@@ -273,8 +312,7 @@ func (s serialOps) updateNodes(ctx context.Context, r common.ReadStatusWriter, o
 }
 func (s serialOps) updateNodeAndOSins(ctx context.Context, r common.ReadStatusWriter, os *upgradev1.OS,
 	node *corev1.Node, osInstance *upgradev1.OSInstance) error {
-	node.Labels[values.LabelSerial] = ""
-	if err := r.Update(ctx, node); err != nil {
+	if err := updateNodeLabelWithRetry(ctx, r, node, values.LabelSerial); err != nil {
 		log.Error(err, "unable to label", "node", node.Name)
 		return err
 	}
