@@ -129,7 +129,7 @@
 
 * 环境要求
   * openEuler Linux x86/AArch64系统
-  * Kubernetes集群已部署
+  * Kubernetes集群已部署，如master为arm架构和openeuler操作系统需内存至少为16G
   * 准备进行升级的Node节点的OS为使用上一节方式制作出来的容器OS
 
 * 部署
